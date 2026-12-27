@@ -1,0 +1,134 @@
+\documentclass[11pt,a4paper]{amsart}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+
+\title[Glog-ZK: 50-Constraint Quadratic-Chamber Logarithm]{Glog-ZK: A 50-Constraint Quadratic-Chamber Logarithm for Zero-Knowledge Circuits and Deterministic On-Chain Arithmetic}
+
+\author{Udaybhansinh Rathod}
+\address{Independent Researcher, Gujarat, India (ORCID: 0009-0005-5042-4586)}
+\urladdr{https://udayrathod.com/gps-lab}
+\date{December 2026}
+
+\subjclass[2020]{94A60, 11Y16, 68W30}
+\keywords{Zero-knowledge proofs, R1CS, Circom, Solidity, Pad\'e approximation, quadratic chambers, Geometric Prime Square framework}
+
+\begin{document}
+
+\begin{abstract}
+Evaluating the natural logarithm $\ln(x)$ inside Rank-1 Constraint Systems (R1CS) and Ethereum Virtual Machine (EVM) smart contracts is notoriously expensive because neither environment provides native floating-point arithmetic. Standard polynomial or Chebyshev fixed-point circuits typically require 350 to 900+ R1CS constraints per logarithm. We present \texttt{Glog-ZK}, a pure-rational, float-free fixed-point logarithm derived from the Geometric Prime Square (GPS) quadratic-chamber stratification $C_S = [S^2, (S+1)^2)$. Normalizing any positive integer by $4^k$ into $u \in [256, 1024)$ with $S = \lfloor \sqrt{u} \rfloor \in [16, 31]$, \texttt{Glog-ZK} combines a 16-entry $4 \times 4$ bilinear anchor lookup (requiring only 5 non-linear multiplications) with a single-division Pad\'e-[1/1] chamber residual $2(u - S^2)/(u + S^2)$. Our Circom~2.1.6 implementation (\texttt{GlogZKChamber16}) compiles to exactly \textbf{50 R1CS constraints} (49 variables), achieves a verified maximum relative error of \textbf{0.002401\%} across all 768 integers in $[256, 1023]$, and translates directly to an $O(1)$-gas Solidity library (\texttt{GlogZK.sol}) for deterministic on-chain logarithms and Shannon entropy.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+Logarithms are ubiquitous in privacy-preserving machine learning (softmax, cross-entropy, KL divergence), zero-knowledge cryptography, and decentralized finance (logarithmic bonding curves, LMSR market makers, and volatility oracles). Yet R1CS-based ZK circuits and EVM smart contracts operate strictly over finite fields or 256-bit integers.
+
+Conventional fixed-point logarithm implementations rely on:
+\begin{enumerate}
+\item High-degree Taylor or Chebyshev polynomials (degree 8 to 11), consuming roughly 350--900 R1CS constraints per evaluation; or
+\item Iterative bit-by-bit CORDIC / binary-search loops, incurring large constraint or gas overhead.
+\end{enumerate}
+
+In the Geometric Prime Square (GPS) framework, positive integers are partitioned into consecutive quadratic chambers $C_S = [S^2, (S+1)^2)$ of gnomon width $2S + 1$. Because $\ln(u)$ is nearly linear and antisymmetrically well-approximated around $S^2$ by a degree-$[1/1]$ Pad\'e rational function, a single chamber step delivers high precision with minimal non-linear arithmetic.
+
+\section{Quadratic-Chamber Pad\'e-[1/1] Construction}
+
+\begin{definition}[Normalized Chamber Decomposition]
+For any positive integer $x \ge 1$, write $x = u \cdot 4^k$ (or fixed-point scaled equivalent) with $u \in [256, 1024)$ and $k \in \mathbb{Z}$. Let $S = \lfloor \sqrt{u} \rfloor \in \{16, 17, \dots, 31\}$ be its chamber index, and let $r = u - S^2 \in [0, 2S]$ be its chamber offset.
+\end{definition}
+
+Writing $u = S^2(1 + \delta)$ with $\delta = r / S^2 \in [0, 2/S)$, we have
+\[
+\ln(u) = 2\ln(S) + \ln(1 + \delta).
+\]
+Replacing $\ln(1+\delta)$ by its diagonal Pad\'e-[1/1] approximant $\frac{2\delta}{2 + \delta} = \frac{2(u - S^2)}{u + S^2}$ yields the pure-rational chamber formula:
+\begin{equation}\label{eq:glog}
+\operatorname{Glog}_{16}(u) = A(S) + \left\lfloor \frac{2 \cdot \mathrm{WAD} \cdot (u - S^2)}{u + S^2} \right\rfloor, \qquad A(S) = \operatorname{round}(2\ln(S)\cdot 10^{18}).
+\end{equation}
+
+\begin{proposition}[Third-Order Chamber Residual Error]
+For $u \in [S^2, (S+1)^2)$ and $\delta = (u - S^2)/S^2 < 2/S$, the Pad\'e-[1/1] approximation error satisfies
+\[
+\left|\ln(1+\delta) - \frac{2\delta}{2+\delta}\right| \le \frac{\delta^3}{12} < \frac{2}{3S^3}.
+\]
+For $S \ge 16$, this caps the absolute error below $2/(3 \cdot 16^3) \approx 1.63 \times 10^{-4}$ (and empirically $1.3598 \times 10^{-4}$, or $0.002401\%$ relative error on $[256, 1023]$).
+\end{proposition}
+
+\section{50-Constraint R1CS Architecture (Circom 2.1.6)}
+Inside \texttt{glog\_zk.circom} (\texttt{GlogZKChamber16}), the circuit enforces \eqref{eq:glog} in 50 BN254 R1CS constraints:
+\begin{enumerate}
+\item \textbf{Chamber Witness \& Range Check:} Prover witnesses $S = \lfloor \sqrt{u} \rfloor$. The circuit computes $S^2$, $\mathrm{rem} = u - S^2$, and enforces $0 \le \mathrm{rem} \le 63$ and $0 \le 2S - \mathrm{rem} \le 63$ via two 6-bit decompositions.
+\item \textbf{Bilinear $4 \times 4$ Anchor Lookup:} Setting $\mathrm{idx} = S - 16 \in [0, 15]$ via 4 bits $(b_0, b_1, b_2, b_3)$, the 16 precomputed anchors $A(16..31)$ are interpolated bilinearly using only 5 non-linear multiplications ($b_0 b_1$, $b_2 b_3$, and three cross terms).
+\item \textbf{Single-Division Remainder Check:} Prover witnesses $q, e$ satisfying $q(u + S^2) = 2\cdot\mathrm{WAD}\cdot \mathrm{rem} - e$, with $0 \le e < u + S^2$ enforced via two 11-bit range checks ($u + S^2 < 2048$).
+\end{enumerate}
+
+\section{Worked Formula Example ($u = 300$ and $x = 10^6$)}
+To illustrate the exact integer pipeline without floating-point calls:
+\begin{enumerate}
+\item \textbf{Direct band input ($u = 300$):} Here $S = \lfloor \sqrt{300} \rfloor = 17$, $S^2 = 289$, $\mathrm{rem} = 300 - 289 = 11$, and $\mathrm{den} = 300 + 289 = 589$. From the 16-entry table, $A(17) = 5666426688112432160$. The Pad\'e-[1/1] quotient is
+\[
+q = \left\lfloor \frac{2 \cdot 10^{18} \cdot 11}{589} \right\rfloor = 37351443123938879,
+\]
+giving $\operatorname{Glog}_{16}(300) = 5.703778131236371039 \times 10^{18}$, compared to $\ln(300) \approx 5.703782474656201$ (relative error $0.000076\%$).
+\item \textbf{General input ($x = 10^6$):} Shifting by $4^{-5}$ ($k = 5$) maps $10^6$ to $u = 10^6 / 1024 = 976.5625$ (with $50$-bit fractional scaling in \texttt{GlogZK.sol}), landing in chamber $S = 31$ ($31^2 = 961$) and returning $13.815510213$ vs.\ $\ln(10^6) = 13.815510558$ ($0.000003\%$ relative error).
+\end{enumerate}
+
+\section{Empirical Verification & On-Chain Entropy}
+
+\begin{table}[ht]
+\centering
+\caption{Verified \texttt{Glog-ZK} benchmarks across Circom R1CS, 128-bit sweeps, and Shannon entropy.}
+\label{tab:bench}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Benchmark} & \textbf{Measured Result} & \textbf{Scope / Target} \\
+\midrule
+Circom R1CS Cost & 50 constraints (49 variables) & BN254 (\texttt{GlogZKChamber16}) \\
+Exhaustive Domain $[256, 1023]$ & 768 / 768 passed, max rel err $0.002401\%$ & Max abs err $0.00013598$ \\
+\texttt{glog16} / \texttt{glog64} Sweeps & $< 0.004704\%$ / $< 0.0000764\%$ & Inputs up to $2^{128}-1$ \\
+Shannon Entropy $H_{\mathrm{GPS}}$ & $\le 3.45 \times 10^{-7}$ nats abs error & Uniform, Zipf, Prime-gap, Near-det \\
+BigInt Throughput & 1,205,160 ops/sec (83 ms / 100k ops) & Node.js BigInt reference \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The companion Solidity library (\texttt{GlogZK.sol}) pairs bit-pair normalization with the same 16-entry anchor and Pad\'e-[1/1] residual to compute $\ln(x)$ and Shannon entropy $H_{\mathrm{GPS}}(w) = \ln(\sum w_i) - \frac{1}{\sum w_i}\sum w_i \ln(w_i)$ in $O(1)$ gas per term with zero floating-point drift.
+
+\section{Conclusion}
+\texttt{Glog-ZK} demonstrates that GPS quadratic-chamber geometry translates directly into a minimal cryptographic primitive: a 50-constraint ZK logarithm and $O(1)$ deterministic EVM entropy engine ready for ZK-ML and on-chain applications.
+
+\begin{thebibliography}{9}
+\bibitem{Rathod2026GPS1}
+U.~Rathod, \emph{The Geometric Prime Square Framework (Paper I): Unified Architecture, Quadratic Chamber Dynamics, Spectral Duality, and Obstructions}, Zenodo, 2026, \texttt{doi:10.5281/zenodo.25553144}.
+
+\bibitem{Rathod2026GPS2}
+U.~Rathod, \emph{The Geometric Prime Square Framework (Paper II): Complete Step-by-Step Proofs, Elementary Derivations, and Standalone Lean 4 Archive}, Zenodo, 2026, \texttt{doi:10.5281/zenodo.25553326}.
+
+\bibitem{Rathod2026GPS3}
+U.~Rathod, \emph{The Geometric Prime Square Framework (Paper III): Gnomon Domino Chains, the Pronic Zeta Counterexample, Extended Chamber Conjectures, and the Discrete Phase Atlas}, Zenodo, 2026, \texttt{doi:10.5281/zenodo.25556585}.
+
+\bibitem{BakerGravesMorris1996}
+G.~A.~Baker Jr.\ and P.~Graves-Morris, \emph{Pad\'e Approximants}, 2nd ed., Encyclopedia of Mathematics and its Applications, Cambridge University Press, 1996.
+
+\bibitem{Groth2016}
+J.~Groth, \emph{On the Size of Pairing-Based Non-Interactive Arguments}, Advances in Cryptology -- EUROCRYPT 2016, LNCS 9666, pp.~305--326, Springer, 2016.
+
+\bibitem{Volder1959}
+J.~E.~Volder, \emph{The CORDIC Trigonometric Computing Technique}, IRE Transactions on Electronic Computers, EC-8(3):330--334, 1959.
+
+\bibitem{Shannon1948}
+C.~E.~Shannon, \emph{A Mathematical Theory of Communication}, Bell System Technical Journal, 27(3):379--423, 1948.
+\end{thebibliography}
+
+\end{document}
